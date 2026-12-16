@@ -1,18 +1,23 @@
 #!/bin/bash
 # tags: meta policy
-# Spec references in commit messages, pull request descriptions and commit ranges.
+# Spec references in commit messages, pull request descriptions and commit ranges,
+# and their resolution against stand-ins for netfyr/specs, the spec board and GitHub.
 
 set -uo pipefail
+unset NETFYR_SPECS_RAW NETFYR_GITHUB_API NETFYR_BOARD_API GITHUB_TOKEN
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE XDG_CONFIG_HOME
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 checker="$repo_root/scripts/spec-refs.py"
+fake_http="$repo_root/tests/lib/fake-http.py"
 [ -x "$checker" ] || { echo "FAIL: $checker not found or not executable" >&2; exit 1; }
+[ -r "$fake_http" ] || { echo "FAIL: $fake_http not found" >&2; exit 1; }
 command -v python3 >/dev/null || { echo "FAIL: python3 not found" >&2; exit 1; }
 command -v git >/dev/null || { echo "FAIL: git not found" >&2; exit 1; }
 
 tmp="$(mktemp -d)" || { echo "FAIL: mktemp -d failed" >&2; exit 1; }
-trap 'rm -rf "$tmp"' EXIT
+server=""
+trap '[ -z "$server" ] || kill "$server" 2>/dev/null; rm -rf "$tmp"' EXIT
 
 # Keep the user's git configuration and any enclosing repository out of the checks.
 export HOME="$tmp/home" GIT_CONFIG_NOSYSTEM=1 GIT_CEILING_DIRECTORIES="$tmp"
@@ -480,6 +485,167 @@ git -C "$work" add file
 commit "Add a file" "" "Spec: core/003-policies"
 git -C "$work" revert --no-edit HEAD >/dev/null 2>&1 || fail "git revert failed in the fixture"
 range_passes "a commit made by git revert" "" check-range "HEAD~1..HEAD"
+reset_to "$feature"
+
+## Resolution against netfyr/specs, the board and GitHub
+
+www="$tmp/www"
+pulls="$www/api/repos/netfyr/specs/pulls"
+mkdir -p "$www/raw" "$pulls"
+
+for spec in core/003-policies core/002-schema-validation core/201-lease core/202-draft \
+    core/204-modified core/205-unmerged core/206-incomplete core/207-flaky core/208-paged \
+    core/209-elsewhere core/210-nopr netfyr-philosophy notes; do
+    mkdir -p "$(dirname "$www/raw/$spec.md")"
+    printf '# %s\n' "$spec" >"$www/raw/$spec.md"
+done
+
+# github_pr NUMBER MERGED BASE_BRANCH CHANGED_FILES FILENAME:STATUS...
+github_pr() {
+    local number="$1" merged="$2" branch="$3" changed="$4" entry files="" sep="" merged_at=null
+    shift 4
+    if [ "$merged" = true ]; then merged_at='"2026-10-08T14:08:32Z"'; fi
+    printf '{"number": %s, "state": "closed", "merged": %s, "merged_at": %s, "changed_files": %s,
+ "base": {"ref": "%s", "repo": {"full_name": "netfyr/specs", "default_branch": "main"}}}\n' \
+        "$number" "$merged" "$merged_at" "$changed" "$branch" >"$pulls/$number.json"
+    mkdir -p "$pulls/$number"
+    for entry in "$@"; do
+        files+="$sep{\"filename\": \"${entry%:*}\", \"status\": \"${entry##*:}\"}"
+        sep=", "
+    done
+    printf '[%s]\n' "$files" >"$pulls/$number/files"
+}
+github_pr 12 true main 1 core/003-policies.md:added
+github_pr 83 true main 1 core/201-lease.md:added
+github_pr 90 true main 1 core/201-lease.md:modified
+github_pr 95 false main 1 core/202-draft.md:added
+github_pr 96 true main 1 core/204-modified.md:modified
+github_pr 97 false main 1 core/205-unmerged.md:added
+github_pr 98 true main 2 core/206-incomplete.md:added
+printf '502\n' >"$pulls/99.status"
+github_pr 100 true main 2 notes.md:added
+printf '<{base}/api/repos/netfyr/specs/pulls/100/files?page=2>; rel="next"\n' >"$pulls/100/files.link"
+printf '[{"filename": "core/208-paged.md", "status": "added"}]\n' >"$pulls/100/files@2"
+github_pr 101 true draft 1 core/209-elsewhere.md:added
+
+feature_entry() {
+    printf '{"id": "%s", "namespace": "netfyr/specs", "kind": "feature", "specPath": "%s.md", "pr": %s, "prState": "%s"}' \
+        "$1" "$2" "$3" "$4"
+}
+{
+    printf '{"at": "2026-12-16T08:00:00Z", "stale": false, "next": null, "specs": [\n'
+    feature_entry lease core/201-lease 83 merged; printf ',\n'
+    feature_entry policies core/003-policies 12 merged; printf ',\n'
+    printf '{"id": "schema", "namespace": "netfyr/specs", "kind": "feature", "specPath": "core/002-schema-validation.md", "pr": 11, "prState": "merged", "superseded": true},\n'
+    printf '{"id": "philosophy", "namespace": "netfyr/specs", "kind": "top-level", "specPath": "netfyr-philosophy.md", "pr": 23, "prState": "merged"},\n'
+    feature_entry draft core/202-draft 95 open; printf ',\n'
+    feature_entry modified core/204-modified 96 merged; printf ',\n'
+    feature_entry unmerged core/205-unmerged 97 merged; printf ',\n'
+    feature_entry incomplete core/206-incomplete 98 merged; printf ',\n'
+    feature_entry flaky core/207-flaky 99 merged; printf ',\n'
+    feature_entry paged core/208-paged 100 merged; printf ',\n'
+    feature_entry elsewhere core/209-elsewhere 101 merged; printf ',\n'
+    printf '{"id": "nopr", "namespace": "netfyr/specs", "kind": "feature", "specPath": "core/210-nopr.md", "pr": null, "prState": null},\n'
+    printf '{"id": "foreign", "namespace": "other/specs", "kind": "feature", "specPath": "core/201-lease.md", "pr": 5, "prState": "merged"},\n'
+    printf '{"id": "unpublished", "namespace": "netfyr/specs", "kind": "feature", "specPath": null, "pr": null, "prState": null}\n'
+    printf ']}\n'
+} >"$www/board.json"
+sed 's/"stale": false/"stale": true/' "$www/board.json" >"$www/board-stale.json"
+sed 's/"stale": false, //' "$www/board.json" >"$www/board-unknown.json"
+sed 's/"specs": \[/&\n{"id": "twin", "namespace": "netfyr\/specs", "kind": "feature", "specPath": "core\/201-lease.md", "pr": 84, "prState": "merged"},/' \
+    "$www/board.json" >"$www/board-ambiguous.json"
+# The same board split over two pages, with the lease spec on the second.
+python3 - "$www" <<'EOF' || fail "could not prepare the paged board"
+import json, sys
+www = sys.argv[1]
+board = json.load(open(f"{www}/board.json"))
+first = [s for s in board["specs"] if s["id"] == "policies"]
+rest = [s for s in board["specs"] if s["id"] != "policies"]
+json.dump(dict(board, specs=first, next="/board-page2.json"), open(f"{www}/board-page1.json", "w"))
+json.dump(dict(board, specs=rest), open(f"{www}/board-page2.json", "w"))
+EOF
+
+python3 "$fake_http" "$www" "$tmp/port" "$tmp/requests" 2>"$tmp/http.err" &
+server=$!
+for _ in $(seq 100); do
+    if [ -s "$tmp/port" ]; then break; fi
+    sleep 0.05
+done
+[ -s "$tmp/port" ] || { echo "FAIL: the fake HTTP server did not start: $(cat "$tmp/http.err")" >&2; exit 1; }
+base_url="http://127.0.0.1:$(cat "$tmp/port")"
+export NETFYR_SPECS_RAW="$base_url/raw" NETFYR_GITHUB_API="$base_url/api" NETFYR_BOARD_API="$base_url/board.json"
+
+verified_accept() { local desc="$1" want="$2"; shift 2; lines "$@" >"$tmp/msg"
+    passes "$desc" "$want" check-msg --verify "$tmp/msg"; }
+verified_reject() { local desc="$1" pattern="$2"; shift 2; lines "$@" >"$tmp/msg"
+    rejects "$desc" "$pattern" check-msg --verify "$tmp/msg"; }
+
+verified_accept "a spec that exists" core/003-policies "Do a thing" "" "Spec: core/003-policies"
+verified_reject "a dangling reference" "core/404-ghost.md does not exist in the specs repository" \
+    "Do a thing" "" "Spec: core/404-ghost"
+verified_accept "a published top-level spec" netfyr-philosophy "Clarify" "" "Spec: netfyr-philosophy"
+verified_reject "a root file the board does not list as top-level" "is not a published top-level spec" \
+    "Clarify" "" "Spec: notes"
+verified_reject "an unverified feature slug" "policies.md does not exist" "Do a thing" "" "Spec: policies"
+
+: >"$tmp/requests"
+verified_accept "maintenance, which resolves nothing" No-Spec "Tidy" "" "No-Spec: Spelling only"
+[ ! -s "$tmp/requests" ] || fail "maintenance looked something up: $(cat "$tmp/requests")"
+
+verified_accept "a completion trailer naming the original publication" core/201-lease \
+    "Finish" "" "Spec: core/201-lease" "Implements: netfyr/specs#83"
+verified_reject "a revision PR in place of the original" "to its original publication netfyr/specs#83, not #90" \
+    "Finish" "" "Spec: core/201-lease" "Implements: netfyr/specs#90"
+grep -qF "modified core/201-lease.md rather than adding it" "$tmp/err" \
+    || fail "GitHub was not asked independently about the revision PR: $(cat "$tmp/err")"
+verified_reject "a completion trailer for another spec" "maps core/003-policies to its original publication netfyr/specs#12" \
+    "Finish" "" "Spec: core/003-policies" "Implements: netfyr/specs#83"
+verified_reject "an unmerged publication" "was not merged" "Finish" "" "Spec: core/202-draft" "Implements: netfyr/specs#95"
+verified_reject "a PR that only modified the spec" "modified core/204-modified.md rather than adding it" \
+    "Finish" "" "Spec: core/204-modified" "Implements: netfyr/specs#96"
+verified_reject "a PR the board calls merged but GitHub does not" "netfyr/specs#97 was not merged" \
+    "Finish" "" "Spec: core/205-unmerged" "Implements: netfyr/specs#97"
+verified_reject "an incomplete file listing" "listed 1 of the 2 files" \
+    "Finish" "" "Spec: core/206-incomplete" "Implements: netfyr/specs#98"
+verified_reject "an unverifiable response" "returned HTTP 502" \
+    "Finish" "" "Spec: core/207-flaky" "Implements: netfyr/specs#99"
+verified_accept "a file listing spread over two pages" core/208-paged \
+    "Finish" "" "Spec: core/208-paged" "Implements: netfyr/specs#100"
+verified_reject "a PR merged outside the default branch" "merged into netfyr/specs draft" \
+    "Finish" "" "Spec: core/209-elsewhere" "Implements: netfyr/specs#101"
+verified_reject "a spec the board records no publication for" "records no publication PR" \
+    "Finish" "" "Spec: core/210-nopr" "Implements: netfyr/specs#102"
+verified_reject "a completion trailer for a spec that does not exist" "core/404-ghost.md does not exist" \
+    "Finish" "" "Spec: core/404-ghost" "Implements: netfyr/specs#83"
+NETFYR_BOARD_API="$base_url/board-stale.json" verified_reject "stale board metadata" "stale" \
+    "Finish" "" "Spec: core/201-lease" "Implements: netfyr/specs#83"
+NETFYR_BOARD_API="$base_url/board-ambiguous.json" verified_reject "an ambiguous board mapping" "ambiguous" \
+    "Finish" "" "Spec: core/201-lease" "Implements: netfyr/specs#83"
+NETFYR_BOARD_API="$base_url/no-board.json" verified_reject "an unreachable board" "cannot verify" \
+    "Finish" "" "Spec: core/201-lease" "Implements: netfyr/specs#83"
+
+: >"$tmp/requests"
+GITHUB_TOKEN=secret verified_accept "a token-authenticated completion check" core/201-lease \
+    "Finish" "" "Spec: core/201-lease" "Implements: netfyr/specs#83"
+grep -q '^/api/.* auth$' "$tmp/requests" || fail "GITHUB_TOKEN was not sent to the GitHub API"
+if grep -v '^/api/' "$tmp/requests" | grep -q ' auth$'; then fail "GITHUB_TOKEN was sent outside the GitHub API"; fi
+
+reset_to "$feature"
+ghost_base="$(tip)"
+commit "Haunt" "" "Spec: core/404-ghost"
+range_rejects "a pull request referencing a missing spec" "core/404-ghost.md does not exist in the specs repository" \
+    check-range --verify "$ghost_base..HEAD"
+reset_to "$feature"
+commit "Close it" "" "Spec: core/003-policies" "Implements: netfyr/specs#12"
+pr_passes "a verified completing pull request" core/003-policies "$closer_base..HEAD" \
+    "Spec: core/003-policies" "Implements: netfyr/specs#12"
+lines "Spec: core/003-policies" "Implements: netfyr/specs#12" >"$tmp/desc"
+range_passes "CI's own invocation" core/003-policies check-pr --verify --description "$tmp/desc" "$closer_base..HEAD"
+reset_to "$feature"
+commit "Close it" "" "Spec: core/003-policies" "Implements: netfyr/specs#83"
+lines "Spec: core/003-policies" "Implements: netfyr/specs#83" >"$tmp/desc"
+range_rejects "a verified pull request completing with the wrong PR" "maps core/003-policies to its original publication" \
+    check-pr --verify --description "$tmp/desc" "$closer_base..HEAD"
 reset_to "$feature"
 
 ## Tracing a spec through history

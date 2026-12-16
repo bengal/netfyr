@@ -1,27 +1,41 @@
 #!/usr/bin/env python3
 """Check the spec declarations of commits and pull requests.
 
-  spec-refs.py check-msg FILE
+  spec-refs.py check-msg [--verify] FILE
       one commit message, as the commit-msg hook passes it
-  spec-refs.py check-description FILE
+  spec-refs.py check-description [--verify] FILE
       a pull request description
-  spec-refs.py check-range BASE..HEAD
+  spec-refs.py check-range [--verify] BASE..HEAD
       the commits of a pull request
-  spec-refs.py check-pr --description FILE BASE..HEAD
+  spec-refs.py check-pr [--verify] --description FILE BASE..HEAD
       a pull request's commits and description together, as CI checks them
 
 A passing check prints its classification on stdout: the canonical spec path,
 No-Spec for maintenance, or nothing when every commit is exempt. Diagnostics go
-to stderr.
+to stderr. Without --verify the checks work offline and check format only.
+
+Env: NETFYR_SPECS_RAW, NETFYR_GITHUB_API and NETFYR_BOARD_API override where spec
+files, pull requests and board metadata are read from. GITHUB_TOKEN, when set,
+authenticates the GitHub API calls.
 """
 
 import argparse
+import json
+import os
 import re
 import subprocess
 import sys
+import urllib.parse
 
 SPECS_REPO = "netfyr/specs"
 NO_SPEC = "No-Spec"
+
+BOARD_API = os.environ.get("NETFYR_BOARD_API") or "https://specs.netfyr.io/api/specs"
+GITHUB_API = (os.environ.get("NETFYR_GITHUB_API") or "https://api.github.com").rstrip("/")
+SPECS_RAW = (
+    os.environ.get("NETFYR_SPECS_RAW") or f"https://raw.githubusercontent.com/{SPECS_REPO}/HEAD"
+).rstrip("/")
+TIMEOUT = 20
 
 # The board's completion grammar, applied to the whole original message. re.ASCII
 # keeps \b, \w and \d to ASCII as in the ECMAScript original, and stops IGNORECASE
@@ -49,6 +63,22 @@ DECLARE = (
     "'No-Spec: <reason>' for maintenance that preserves behavior"
 )
 COMPLETION_FORM = f"'Implements: {SPECS_REPO}#N'"
+
+
+class Lookup(Exception):
+    """Metadata could not be read, or does not settle the question asked."""
+
+
+class NotFound(Lookup):
+    pass
+
+
+class NotOnBoard(Lookup):
+    pass
+
+
+def is_number(value):
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def is_top_level(path):
@@ -332,6 +362,204 @@ def check_message(text, label, name=None, description=False, parents=1, merging=
     return res
 
 
+def http_get(url, github=False):
+    # Imported here: it doubles the start-up time of the offline commit-msg check.
+    import urllib.error
+    import urllib.request
+
+    headers = {"User-Agent": "netfyr-spec-refs"}
+    if github:
+        headers["Accept"] = "application/vnd.github+json"
+        headers["X-GitHub-Api-Version"] = "2022-11-28"
+        token = os.environ.get("GITHUB_TOKEN")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+            return response.read(), response.headers
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise NotFound(f"{url} returned 404") from None
+        raise Lookup(f"{url} returned HTTP {e.code}") from None
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, FileNotFoundError):
+            raise NotFound(f"{url} does not exist") from None
+        raise Lookup(f"cannot read {url}: {e.reason}") from None
+    except (OSError, ValueError) as e:
+        raise Lookup(f"cannot read {url}: {e}") from None
+
+
+def get_json(url, github=False):
+    body, headers = http_get(url, github)
+    try:
+        return json.loads(body.decode("utf-8")), headers
+    except ValueError:
+        raise Lookup(f"{url} did not return JSON") from None
+
+
+def next_link(headers, url):
+    for part in (headers.get("Link") or "").split(","):
+        match = re.match(r'\s*<([^>]*)>\s*;(.*)', part)
+        if match and re.search(r'\brel="?next"?', match.group(2)):
+            return urllib.parse.urljoin(url, match.group(1))
+    return None
+
+
+def fetch_board():
+    url, seen, specs = BOARD_API, set(), []
+    while url:
+        if url in seen or len(seen) >= 100:
+            raise Lookup("the board's pagination does not end")
+        seen.add(url)
+        page, _ = get_json(url)
+        if not isinstance(page, dict) or not isinstance(page.get("specs"), list):
+            raise Lookup(f"the board at {url} returned no spec list")
+        if page.get("stale") is True:
+            raise Lookup("the board reports that its metadata is stale; retry once it has refreshed")
+        if page.get("stale") is not False:
+            raise Lookup("the board does not say whether its metadata is current")
+        specs.extend(page["specs"])
+        following = page.get("next")
+        if following is not None and not isinstance(following, str):
+            raise Lookup(f"the board at {url} returned an unreadable next page")
+        url = urllib.parse.urljoin(url, following) if following else None
+    return specs
+
+
+def board_entry(specs, repo, path):
+    want = path + ".md"
+    matches = [
+        s for s in specs if isinstance(s, dict) and s.get("namespace") == repo and s.get("specPath") == want
+    ]
+    if not matches:
+        raise NotOnBoard(f"the board lists no {repo} spec at {want}")
+    if len(matches) > 1:
+        ids = ", ".join(str(s.get("id")) for s in matches)
+        raise Lookup(f"the board maps {repo} {want} to {len(matches)} specs ({ids}), so the mapping is ambiguous")
+    return matches[0]
+
+
+class Resolver:
+    """Resolves references against netfyr/specs, the board and GitHub, once each."""
+
+    def __init__(self):
+        self._files = {}
+        self._board = None
+        self._completions = {}
+
+    def board(self):
+        if self._board is None:
+            self._board = fetch_board()
+        return self._board
+
+    def spec_file(self, path):
+        if path not in self._files:
+            try:
+                http_get(f"{SPECS_RAW}/{path}.md")
+                self._files[path] = True
+            except NotFound:
+                self._files[path] = False
+        return self._files[path]
+
+    def completion_problems(self, path, number):
+        key = (path, number)
+        if key not in self._completions:
+            self._completions[key] = self._completion_problems(path, number)
+        return self._completions[key]
+
+    def _completion_problems(self, path, number):
+        problems = []
+        entry = board_entry(self.board(), SPECS_REPO, path)
+        if entry.get("kind") != "feature":
+            problems.append(f"the board classifies {path} as {entry.get('kind')!r}; only feature specs complete")
+        original = entry.get("pr")
+        if not is_number(original):
+            raise Lookup(f"the board records no publication PR for {path}")
+        if original != number:
+            problems.append(
+                f"the board maps {path} to its original publication {SPECS_REPO}#{original}, not #{number}"
+            )
+        if entry.get("prState") != "merged":
+            problems.append(f"the board records the publication of {path} as {entry.get('prState')!r}, not merged")
+        return problems + self._publication_problems(path, number)
+
+    def _publication_problems(self, path, number):
+        """Whether NUMBER merged and added PATH, asked of GitHub independently of the board."""
+        ref = f"{SPECS_REPO}#{number}"
+        want = path + ".md"
+        try:
+            pr, _ = get_json(f"{GITHUB_API}/repos/{SPECS_REPO}/pulls/{number}", github=True)
+        except NotFound:
+            return [f"{ref} does not exist"]
+        if not isinstance(pr, dict) or pr.get("number") != number:
+            raise Lookup(f"GitHub did not describe {ref}")
+        if pr.get("merged") is not True or not pr.get("merged_at"):
+            return [f"{ref} was not merged, so it did not publish {want}"]
+        base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
+        repo = base.get("repo") if isinstance(base.get("repo"), dict) else {}
+        full, default, branch = repo.get("full_name"), repo.get("default_branch"), base.get("ref")
+        if not all(isinstance(v, str) for v in (full, default, branch)):
+            raise Lookup(f"GitHub's response does not say where {ref} merged")
+        problems = []
+        if full.lower() != SPECS_REPO.lower() or branch != default:
+            problems.append(f"{ref} merged into {full} {branch}, not {SPECS_REPO} {default}")
+        expected = pr.get("changed_files")
+        if not is_number(expected):
+            raise Lookup(f"GitHub does not say how many files {ref} changed")
+        files = self._pr_files(number)
+        if len(files) != expected:
+            raise Lookup(f"GitHub listed {len(files)} of the {expected} files {ref} changed")
+        statuses = [f.get("status") for f in files if f.get("filename") == want]
+        if "added" not in statuses:
+            if statuses:
+                problems.append(
+                    f"{ref} {statuses[0]} {want} rather than adding it; name the PR that originally published it"
+                )
+            else:
+                problems.append(f"{ref} did not add {want}")
+        return problems
+
+    def _pr_files(self, number):
+        url = f"{GITHUB_API}/repos/{SPECS_REPO}/pulls/{number}/files"
+        files, seen = [], set()
+        while url:
+            if url in seen or len(seen) >= 100:
+                raise Lookup(f"GitHub's file listing for {SPECS_REPO}#{number} does not end")
+            seen.add(url)
+            page, headers = get_json(url, github=True)
+            if not isinstance(page, list) or not all(
+                isinstance(f, dict) and isinstance(f.get("filename"), str) for f in page
+            ):
+                raise Lookup(f"GitHub returned an unreadable file listing for {SPECS_REPO}#{number}")
+            files.extend(page)
+            url = next_link(headers, url)
+        return files
+
+
+def verify(res, resolver):
+    """Resolve an accepted real reference, and its completion trailer if any."""
+    if not res.ok or res.path is None:
+        return
+    path = res.path
+    try:
+        if not resolver.spec_file(path):
+            res.fail(f"{path}.md does not exist in the specs repository {SPECS_REPO}")
+            return
+        if res.top_level:
+            try:
+                entry = board_entry(resolver.board(), SPECS_REPO, path)
+            except NotOnBoard:
+                entry = {}
+            if entry.get("kind") != "top-level" or entry.get("prState") != "merged":
+                res.fail(f"'{path}' is not a published top-level spec, and a feature spec is cited by its path")
+        if res.completion is not None:
+            for problem in resolver.completion_problems(path, res.completion):
+                res.fail(problem)
+    except Lookup as e:
+        res.fail(f"cannot verify 'Spec: {path}': {e}")
+
+
 class RangeResult:
     def __init__(self):
         self.errors = []
@@ -365,7 +593,7 @@ def range_commits(rev_range):
     return commits, None
 
 
-def check_range(rev_range):
+def check_range(rev_range, resolver):
     result = RangeResult()
     commits, error = range_commits(rev_range)
     if commits is None:
@@ -379,6 +607,8 @@ def check_range(rev_range):
     for sha, parents, body in commits:
         subject = body.split("\n", 1)[0]
         res = check_message(body, f'{sha[:12]} ("{subject}")', name=sha[:12], parents=len(parents))
+        if resolver:
+            verify(res, resolver)
         result.errors += [f"{res.label}: {e}" for e in res.errors]
         checked.append(res)
 
@@ -420,9 +650,11 @@ def describe(classification):
     return f"'Spec: {classification}'" if classification else "nothing"
 
 
-def check_pr(rev_range, text):
-    commits = check_range(rev_range)
+def check_pr(rev_range, text, resolver):
+    commits = check_range(rev_range, resolver)
     desc = check_message(text, "pull request description", description=True)
+    if resolver:
+        verify(desc, resolver)
     errors = commits.errors + [f"{desc.label}: {e}" for e in desc.errors]
     if commits.ok and desc.ok:
         if commits.classification and desc.classification != commits.classification:
@@ -505,21 +737,27 @@ def finish(errors, classification):
 def cmd_check_msg(args):
     text, comment = hook_message(read_text(args.file))
     res = check_message(text, "commit message", merging=merge_in_progress(text, comment), comment=comment)
+    if args.verify:
+        verify(res, Resolver())
     return finish([f"{res.label}: {e}" for e in res.errors], res.classification)
 
 
 def cmd_check_description(args):
     res = check_message(read_text(args.file), "pull request description", description=True)
+    if args.verify:
+        verify(res, Resolver())
     return finish([f"{res.label}: {e}" for e in res.errors], res.classification)
 
 
 def cmd_check_range(args):
-    result = check_range(args.range)
+    result = check_range(args.range, Resolver() if args.verify else None)
     return finish(result.errors, result.classification)
 
 
 def cmd_check_pr(args):
-    errors, classification = check_pr(args.range, read_text(args.description))
+    errors, classification = check_pr(
+        args.range, read_text(args.description), Resolver() if args.verify else None
+    )
     return finish(errors, classification)
 
 
@@ -530,18 +768,22 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("check-msg", help="check one commit message file")
+    p.add_argument("--verify", action="store_true", help="resolve references online")
     p.add_argument("file")
     p.set_defaults(run=cmd_check_msg)
 
     p = sub.add_parser("check-description", help="check a pull request description")
+    p.add_argument("--verify", action="store_true", help="resolve references online")
     p.add_argument("file")
     p.set_defaults(run=cmd_check_description)
 
     p = sub.add_parser("check-range", help="check the commits of a revision range")
+    p.add_argument("--verify", action="store_true", help="resolve references online")
     p.add_argument("range", help="BASE..HEAD")
     p.set_defaults(run=cmd_check_range)
 
     p = sub.add_parser("check-pr", help="check a pull request's commits and description")
+    p.add_argument("--verify", action="store_true", help="resolve references online")
     p.add_argument("--description", required=True, metavar="FILE")
     p.add_argument("range", help="BASE..HEAD")
     p.set_defaults(run=cmd_check_pr)
