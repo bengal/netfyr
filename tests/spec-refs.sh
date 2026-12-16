@@ -1,7 +1,8 @@
 #!/bin/bash
 # tags: meta policy
 # Spec references in commit messages, pull request descriptions and commit ranges,
-# and their resolution against stand-ins for netfyr/specs, the spec board and GitHub.
+# their resolution against stand-ins for netfyr/specs, the spec board and GitHub,
+# and the trailers derived from the board.
 
 set -uo pipefail
 unset NETFYR_SPECS_RAW NETFYR_GITHUB_API NETFYR_BOARD_API GITHUB_TOKEN
@@ -647,6 +648,60 @@ lines "Spec: core/003-policies" "Implements: netfyr/specs#83" >"$tmp/desc"
 range_rejects "a verified pull request completing with the wrong PR" "maps core/003-policies to its original publication" \
     check-pr --verify --description "$tmp/desc" "$closer_base..HEAD"
 reset_to "$feature"
+
+## Trailers derived from the board
+
+passes "trailers for partial work" "Spec: core/201-lease" trailers --repo netfyr/specs core/201-lease
+passes "trailers for the completing commit" "$(lines "Spec: core/201-lease" "Implements: netfyr/specs#83")" \
+    trailers --repo netfyr/specs --complete core/201-lease
+passes "a supplied original publication" "$(lines "Spec: core/201-lease" "Implements: netfyr/specs#83")" \
+    trailers --repo netfyr/specs --implements netfyr/specs#83 core/201-lease
+passes "the namespace selected by --repo" "$(lines "Spec: core/201-lease" "Implements: other/specs#5")" \
+    trailers --repo other/specs --complete core/201-lease
+passes "a top-level spec" "Spec: netfyr-philosophy" trailers --repo netfyr/specs netfyr-philosophy
+NETFYR_BOARD_API="$base_url/board-page1.json" passes "a board page after the first" \
+    "$(lines "Spec: core/201-lease" "Implements: netfyr/specs#83")" trailers --repo netfyr/specs --complete core/201-lease
+passes "partial work on an unmerged publication" "Spec: core/202-draft" trailers --repo netfyr/specs core/202-draft
+grep -qF "no merged publication" "$tmp/err" || fail "partial work on an unmerged publication gave no warning"
+passes "a superseded spec" "Spec: core/002-schema-validation" trailers --repo netfyr/specs core/002-schema-validation
+grep -qF "superseded" "$tmp/err" || fail "a superseded spec gave no warning"
+
+rejects "a revision PR supplied as the completion" "the board maps it to netfyr/specs#83" \
+    trailers --repo netfyr/specs --implements netfyr/specs#90 core/201-lease
+rejects "a completion naming the implementation repository" "the board maps it to netfyr/specs#83" \
+    trailers --repo netfyr/specs --implements netfyr/netfyr#83 core/201-lease
+rejects "a completion for another spec" "the board maps it to netfyr/specs#12" \
+    trailers --repo netfyr/specs --implements netfyr/specs#83 core/003-policies
+rejects "a bare completion number" "takes OWNER/REPO#N" trailers --repo netfyr/specs --implements '#83' core/201-lease
+rejects "a spec the board does not list" "lists no netfyr/specs spec at core/404-ghost.md" \
+    trailers --repo netfyr/specs core/404-ghost
+rejects "the implementation repository as the spec repository" "lists no netfyr/netfyr spec" \
+    trailers --repo netfyr/netfyr --complete core/201-lease
+rejects "completing an unmerged publication" "has not merged" trailers --repo netfyr/specs --complete core/202-draft
+rejects "completing a top-level spec" "top-level specs end at approved" \
+    trailers --repo netfyr/specs --complete netfyr-philosophy
+rejects "completing a spec with no recorded publication" "records no publication PR" \
+    trailers --repo netfyr/specs --complete core/210-nopr
+rejects "a non-canonical path" "write 'core/201-lease'" trailers --repo netfyr/specs core/201-lease.md
+rejects "a malformed repository" "takes OWNER/REPO" trailers --repo specs core/201-lease
+NETFYR_BOARD_API="$base_url/board-stale.json" rejects "stale board metadata" "stale" \
+    trailers --repo netfyr/specs --complete core/201-lease
+NETFYR_BOARD_API="$base_url/board-unknown.json" rejects "board metadata of unknown freshness" "whether its metadata is current" \
+    trailers --repo netfyr/specs core/201-lease
+NETFYR_BOARD_API="$base_url/board-ambiguous.json" rejects "an ambiguous board mapping" "ambiguous" \
+    trailers --repo netfyr/specs core/201-lease
+NETFYR_BOARD_API="$base_url/no-board.json" rejects "an unreachable board" "404" \
+    trailers --repo netfyr/specs core/201-lease
+run trailers core/201-lease
+[ $? -eq 2 ] || fail "trailers without --repo did not fail as a usage error"
+
+trailer_block="$("$checker" trailers --repo netfyr/specs --complete core/201-lease)"
+lines "Lease addresses" "" "Explain the change." "" 'Fixes: 0123456789ab ("Add leases")' \
+    "$trailer_block" "Signed-off-by: A <a@example.com>" >"$tmp/msg"
+parsed="$(git interpret-trailers --parse <"$tmp/msg")"
+grep -qxF "Spec: core/201-lease" <<<"$parsed" && grep -qxF "Implements: netfyr/specs#83" <<<"$parsed" \
+    || fail "git interpret-trailers did not parse the derived trailers: $parsed"
+passes "a message built from the derived trailers" core/201-lease check-msg --verify "$tmp/msg"
 
 ## Tracing a spec through history
 

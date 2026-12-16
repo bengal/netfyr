@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Check the spec declarations of commits and pull requests.
+"""Check the spec declarations of commits and pull requests, and derive the
+trailers that name a spec.
 
   spec-refs.py check-msg [--verify] FILE
       one commit message, as the commit-msg hook passes it
@@ -9,6 +10,8 @@
       the commits of a pull request
   spec-refs.py check-pr [--verify] --description FILE BASE..HEAD
       a pull request's commits and description together, as CI checks them
+  spec-refs.py trailers --repo OWNER/REPO [--complete | --implements REF] PATH
+      the trailer block naming a spec, derived from the spec board
 
 A passing check prints its classification on stdout: the canonical spec path,
 No-Spec for maintenance, or nothing when every commit is exempt. Diagnostics go
@@ -44,6 +47,8 @@ BOARD_RE = re.compile(r"\bimplements:? ((?:[\w.-]+/[\w.-]+)?#(\d+))", re.IGNOREC
 # A final-paragraph line that must be a valid completion trailer, recognized or not.
 COMPLETION_LINE_RE = re.compile(r"implements(?:[\s:]|$)", re.IGNORECASE | re.ASCII)
 COMPLETION_RE = re.compile(r"Implements: ([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)")
+REFERENCE_RE = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)")
+REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 FEATURE_RE = re.compile(r"([a-z0-9][a-z0-9-]*/)?[0-9]{3}-[a-z0-9-]+")
 TOP_LEVEL_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
@@ -761,9 +766,52 @@ def cmd_check_pr(args):
     return finish(errors, classification)
 
 
+def cmd_trailers(args):
+    repo, path = args.repo, args.path
+    if not REPO_RE.fullmatch(repo):
+        return finish([f"--repo takes OWNER/REPO, not '{repo}'"], "")
+    problem = path_problem(path)
+    if problem:
+        return finish([f"'{path}' {problem}"], "")
+    if args.implements is not None and not REFERENCE_RE.fullmatch(args.implements):
+        return finish([f"--implements takes OWNER/REPO#N, not '{args.implements}'"], "")
+    try:
+        entry = board_entry(fetch_board(), repo, path)
+    except Lookup as e:
+        return finish([str(e)], "")
+
+    kind = entry.get("kind")
+    if kind not in ("feature", "top-level"):
+        return finish([f"the board records {path} as {kind!r}, not as a feature or top-level spec"], "")
+    if (kind == "top-level") != is_top_level(path):
+        return finish([f"the board classifies {path} as {kind}, which its path contradicts"], "")
+
+    lines = [f"Spec: {path}"]
+    number, state = entry.get("pr"), entry.get("prState")
+    if args.complete or args.implements is not None:
+        if kind == "top-level":
+            return finish([f"{path} is a top-level spec; top-level specs end at approved and are never completed"], "")
+        if not is_number(number) or number <= 0:
+            return finish([f"the board records no publication PR for {path}"], "")
+        reference = f"{repo}#{number}"
+        if state != "merged":
+            return finish([f"{reference} has not merged ({state!r}), so {path} cannot be completed"], "")
+        if args.implements is not None and args.implements != reference:
+            return finish(
+                [f"'{args.implements}' is not the original publication of {path}; the board maps it to {reference}"],
+                "",
+            )
+        lines.append(f"Implements: {reference}")
+    elif state != "merged":
+        print(f"warning: {path} has no merged publication; CI resolves Spec: against published specs", file=sys.stderr)
+    if entry.get("superseded") is True:
+        print(f"warning: the board marks {path} as superseded", file=sys.stderr)
+    return finish([], "\n".join(lines))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Check spec references in commits and pull requests."
+        description="Check spec references in commits and pull requests, and derive spec trailers."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -787,6 +835,14 @@ def main(argv=None):
     p.add_argument("--description", required=True, metavar="FILE")
     p.add_argument("range", help="BASE..HEAD")
     p.set_defaults(run=cmd_check_pr)
+
+    p = sub.add_parser("trailers", help="print the trailers naming a spec")
+    p.add_argument("--repo", required=True, help="the spec repository, such as netfyr/specs")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--complete", action="store_true", help="add the completion trailer")
+    group.add_argument("--implements", metavar="REF", help="add this completion reference after checking it")
+    p.add_argument("path", help="the canonical spec path, such as core/004-network-backend")
+    p.set_defaults(run=cmd_trailers)
 
     args = parser.parse_args(argv)
     return args.run(args)
