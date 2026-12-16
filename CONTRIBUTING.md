@@ -161,7 +161,9 @@ Before opening a PR, run `cargo fmt --check`, `cargo test`, `make test` and
 chat or separate review evidence. Update the affected documentation.
 
 Add a `CHANGELOG.md` entry under `## [Unreleased]` for behavior or
-compatibility changes that users or packagers would notice. Name the spec in
+compatibility changes that users or packagers would notice, including those
+from dependency updates. Leave out routine dependency refreshes and
+contributor-only maintenance. Name the governing spec's path, if any, in
 parentheses so readers can find the requirements behind the entry.
 
 ### Declaring the spec
