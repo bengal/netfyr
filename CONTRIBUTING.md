@@ -91,8 +91,9 @@ parsing, validation, data structure invariants, and pure functions. They must no
 on external tools, network namespaces, or built binaries.
 
 Use Rust integration tests in a crate's `tests/` directory to exercise its public
-API. Host shell tests in `tests/*.sh` cover the build, repository conventions
-and shell runner.
+API. Host shell tests in `tests/*.sh` cover the build, repository conventions,
+the shell runner and the spec-reference checks. The spec-reference tests need
+Python 3.
 
 For backend changes that affect Linux networking, build the backend probe and
 run the pytest acceptance suite in a disposable VM. The suite checks kernel
