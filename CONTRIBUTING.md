@@ -43,10 +43,12 @@ make clippy                    # lint
 make hooks                     # install the git hooks (do this once)
 ```
 
-`make hooks` needs [pre-commit](https://pre-commit.com) on your `PATH`.
-The [hook configuration](.pre-commit-config.yaml) runs `cargo fmt --check` on
-commits that touch Rust and Clippy before pushes that touch Rust. An existing
-hook of either type still runs as `<hook>.legacy`.
+`make hooks` needs [pre-commit](https://pre-commit.com) and Python 3 on your
+`PATH`. The [hook configuration](.pre-commit-config.yaml) runs
+`cargo fmt --check` on commits that touch Rust, checks the spec declaration of
+every commit message, and runs Clippy before pushes that touch Rust. If you
+installed the hooks before the message check existed, run `make hooks` again.
+An existing hook of any of these types still runs as `<hook>.legacy`.
 
 ## Code conventions
 
@@ -93,7 +95,7 @@ on external tools, network namespaces, or built binaries.
 Use Rust integration tests in a crate's `tests/` directory to exercise its public
 API. Host shell tests in `tests/*.sh` cover the build, repository conventions,
 the shell runner and the spec-reference checks. The spec-reference tests need
-Python 3.
+Python 3, and the hook test needs pre-commit.
 
 For backend changes that affect Linux networking, build the backend probe and
 run the pytest acceptance suite in a disposable VM. The suite checks kernel
